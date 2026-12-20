@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B 站播放线路
 // @namespace    bilibili-cdn-route-picker
-// @version      1.0.0
+// @version      1.0.1
 // @homepageURL  https://github.com/twobirdsfly/bilibili_cdn_auto_router
 // @downloadURL  https://raw.githubusercontent.com/twobirdsfly/bilibili_cdn_auto_router/main/bilibili-cdn.user.js
 // @updateURL    https://raw.githubusercontent.com/twobirdsfly/bilibili_cdn_auto_router/main/bilibili-cdn.user.js
@@ -1181,6 +1181,31 @@
         border-radius: 1px;
       }
 
+      /* 全屏时把入口移到侧边，给顶部标题、底部进度条和播放控件留出空间。 */
+      :host([data-player-screen]) {
+        top: 35%;
+        bottom: auto;
+        pointer-events: none;
+      }
+      :host([data-player-screen]) #tab {
+        min-height: 34px;
+        padding: 5px 12px;
+        color: #fff;
+        background: rgb(20 20 20 / 72%);
+        border-color: rgb(255 255 255 / 25%);
+        pointer-events: auto;
+      }
+      :host([data-player-screen]) #tab::before {
+        color: #ffad83;
+      }
+      :host([data-player-screen]) section {
+        pointer-events: auto;
+      }
+      :host([data-controls-hidden]) #tab[aria-expanded=false]:not(:hover):not(:focus-visible) {
+        opacity: 0;
+        pointer-events: none;
+      }
+
       /* 主面板 */
       section {
         position: fixed;
@@ -2069,10 +2094,21 @@
     function format_rate(rate) {
       return rate >= 1e6 ? (rate / 1e6).toFixed(2) + " MB/s" : (rate / 1000).toFixed(1) + " kB/s";
     }
+    let screen_player = null;
     function position() {
       if (section.hidden) return;
       const rect = tab.getBoundingClientRect();
       const w = section.offsetWidth;
+      if (screen_player) {
+        const controls = screen_player?.querySelector(".bpx-player-control-wrap");
+        const bottom = innerHeight - Math.max(88, controls?.offsetHeight || 0) - 12;
+        const top = Math.min(64, innerHeight * 0.1);
+        section.style.maxHeight = Math.max(0, bottom - top) + "px";
+        const x = settings.left ? rect.right + 8 : rect.left - w - 8;
+        section.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + "px";
+        section.style.top = Math.max(top, Math.min(rect.top, bottom - section.offsetHeight)) + "px";
+        return;
+      }
       const below = innerHeight - rect.bottom - 14;
       const above = rect.top - 14;
       const upwards = above > below;
@@ -2170,13 +2206,31 @@
       route.value = draft_host;
       apply_selection(order, media);
     };
+    function sync_controls() {
+      host.toggleAttribute("data-controls-hidden", screen_player?.dataset.ctrlHidden === "true");
+    }
+    const controls_observer = new MutationObserver(sync_controls);
     function attach() {
       const parent = document.fullscreenElement || document.documentElement;
+      const player = document.fullscreenElement || Array.from(document.querySelectorAll(
+        '.bpx-player-container[data-screen="web"], .bpx-player-container[data-screen="full"]'
+      )).find(node => node.getClientRects().length) || null;
+      if (player !== screen_player) {
+        controls_observer.disconnect();
+        screen_player = player;
+        host.toggleAttribute("data-player-screen", Boolean(player));
+        if (player) controls_observer.observe(player, { attributeFilter: ["data-ctrl-hidden"] });
+        sync_controls();
+      }
       if (host.parentNode !== parent) parent.append(host);
       if (!section.hidden && section.showPopover && !section.matches(":popover-open")) section.showPopover();
       position();
     }
     document.addEventListener("fullscreenchange", attach);
+    // 网页全屏只改播放器属性，切分 P 时播放器容器也可能被替换。
+    new MutationObserver(attach).observe(document.documentElement, {
+      subtree: true, attributeFilter: ["data-screen"],
+    });
     window.addEventListener("resize", position);
     window.addEventListener("scroll", position, true);
     document.addEventListener("pointerdown", event => {
