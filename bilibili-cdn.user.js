@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B 站播放线路
 // @namespace    bilibili-cdn-route-picker
-// @version      1.0.2
+// @version      1.0.3
 // @homepageURL  https://github.com/twobirdsfly/bilibili_cdn_auto_router
 // @downloadURL  https://raw.githubusercontent.com/twobirdsfly/bilibili_cdn_auto_router/main/bilibili-cdn.user.js
 // @updateURL    https://raw.githubusercontent.com/twobirdsfly/bilibili_cdn_auto_router/main/bilibili-cdn.user.js
@@ -29,8 +29,15 @@
   const VERIFY_CONCURRENCY = 5;
   const SPEED_CACHE_TTL = 4 * 60 * 1000;
   const MAX_PREFETCH_BYTES = 8 * 1024 * 1024;
-  const RESUME_HEADERS_TIMEOUT = 8000;
-  const DIRECT_HEADERS_TIMEOUT = 1500;
+  const HEADERS_TIMEOUT = 1600;
+  const STALL_TIMEOUT = 4000;
+  const MAX_ATTEMPTS = 4;
+  const RETRY_BUDGET = 5500;
+  const RESERVE_HOSTS = ["mirrorhwb", "mirrorcos", "estgoss"].map(name => "upos-sz-" + name + ".bilivideo.com");
+  const PROBE_TIMEOUT = 700;
+  const host_health = new Map();
+  const reserve_samples = new Map();
+  const failures = new Map();
   const pending_segments = new Set();
   const track_names = new Map();
   let candidates = new Map();
@@ -110,6 +117,8 @@
     candidates.clear();
     track_urls = [];
     supplemental.clear();
+    reserve_samples.clear();
+    failures.clear();
     segment_routes = new Map();
     pending_segments.clear();
     clear_measurements();
@@ -185,24 +194,45 @@
     return true;
   }
 
-  // 有些音轨或高清轨道只给了 PCDN。仅复用同一清单中的官方主机，
-  // 路径和完整签名取自本轨道的标准分段地址，不拼接其他画质的参数。
+  // 只换主机，保留本轨道的完整路径和签名。不能使用带 /v1/resource 前缀的地址。
   function add_direct_candidates(tracks, samples) {
     supplemental.clear();
+    reserve_samples.clear();
     const hosts = [...samples.keys()].filter(host => UPOS.test(host));
-    if (!hosts.length) return;
+    const pool = [...new Set([...hosts, ...RESERVE_HOSTS])];
     for (const track of tracks) {
-      const edge = track.find(url => url.protocol === "https:" && /\.edge\.mountaintoys\.cn$/i.test(url.hostname) &&
+      const source = track.find(url => url.protocol === "https:" && !url.username && !url.password &&
+        (UPOS.test(url.hostname) || /\.edge\.mountaintoys\.cn$/i.test(url.hostname)) &&
         /^\/upgcxcode\/[\w./-]+\.m4s$/i.test(url.pathname) && url.searchParams.get("upsig") &&
         url.searchParams.get("deadline") && url.searchParams.get("uparams"));
-      if (!edge) continue;
-      for (const host of hosts) {
+      if (!source) continue;
+      for (const host of pool) {
         if (track.some(url => url.hostname === host)) continue;
-        const candidate = new URL("https://" + host + edge.pathname + edge.search);
+        const candidate = new URL("https://" + host + source.pathname + source.search);
         supplemental.add(candidate.href);
         track.push(candidate);
+        if (!samples.has(host) && !reserve_samples.has(host)) reserve_samples.set(host, candidate.href);
       }
     }
+    // 清单有官方入口时按需启用备用池，正常起播无需增加测速流量。
+    if (!hosts.length || [...reserve_samples.keys()].some(host => candidates.has(host) || host === chosen)) {
+      for (const [host, raw] of reserve_samples) samples.set(host, raw);
+    }
+  }
+
+  function enable_reserves() {
+    if (!reserve_samples.size) return false;
+    let added = false;
+    for (const [host, raw] of reserve_samples) {
+      if (candidates.has(host)) continue;
+      candidates.set(host, raw);
+      added = true;
+    }
+    if (added) {
+      finished_at = 0;
+      schedule_render();
+    }
+    return added;
   }
 
   function reorder_payload(payload) {
@@ -220,6 +250,7 @@
       }
     }
     if (samples.size) {
+      add_direct_candidates(tracks, samples);
       // 网页会在首屏后刷新签名与清晰度清单，同一视频的节点测速可以继续。
       for (const name of speeds.keys()) {
         if (!samples.has(name) || (measured_official && samples.get(name) !== candidates.get(name))) {
@@ -229,7 +260,6 @@
       }
       if ([...samples.keys()].some(name => !candidates.has(name))) finished_at = 0;
       candidates = samples;
-      add_direct_candidates(tracks, samples);
       track_urls = tracks;
       // 忽略清单顺序和重复读取，实际签名或轨道变化才重新核对官方落点。
       const key = JSON.stringify(tracks.map(track => track.filter(url => UPOS.test(url.hostname))
@@ -239,20 +269,26 @@
         verifying?.abort();
         panel?.manifest_changed();
       }
-      // 新清单只继承仍属于同轨道的地址对，过期签名和失效的路由自然退出。
-      if (segment_routes.size) {
-        const valid = new Map();
-        for (const track of tracks) {
-          const group = new Set(track.map(url => url.href));
-          for (const source of group) {
-            const target = segment_routes.get(source);
-            if (group.has(target)) valid.set(source, target);
+      // PCDN 入口可能单独换签。只要目标完整地址仍在同一轨道，就为新入口重建映射。
+      const valid = new Map();
+      const listed = new Set();
+      for (const track of tracks) {
+        const group = new Set(track.map(url => url.href));
+        let retained;
+        for (const source of group) {
+          listed.add(source);
+          const target = segment_routes.get(source);
+          if (group.has(target) && !cooling(target)) {
+            valid.set(source, target);
+            if (verified_media?.has(target)) retained = target;
           }
         }
-        for (const source of segment_routes.keys()) {
-          if (!valid.has(source)) segment_routes.delete(source);
-        }
+        if (retained) for (const source of group) valid.set(source, retained);
       }
+      for (const source of segment_routes.keys()) if (!valid.has(source)) segment_routes.delete(source);
+      for (const [source, target] of valid) segment_routes.set(source, target);
+      for (const url of failures.keys()) if (!listed.has(url)) failures.delete(url);
+      for (const url of verified_media || []) if (!listed.has(url)) verified_media.delete(url);
       schedule_render();
     }
     return changed;
@@ -410,12 +446,13 @@
     speeds.clear();
   }
 
-  async function sample_speed(raw, batch, limit, only_official) {
-    const direct = supplemental.has(raw);
+  async function sample_speed(raw, batch, limit, only_official, { quick = false, automatic = false } = {}) {
+    const direct = quick || supplemental.has(raw);
     const controller = new AbortController();
     const cancel = () => controller.abort();
     batch.signal.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, SAMPLE_TIMEOUT);
+    const timer = setTimeout(cancel, quick ? PROBE_TIMEOUT : SAMPLE_TIMEOUT);
+    const headers_timer = automatic ? setTimeout(cancel, HEADERS_TIMEOUT) : undefined;
     probe_urls.add(raw);
     const start = performance.now();
     try {
@@ -425,6 +462,7 @@
         cache: "no-store", credentials: "omit", signal: controller.signal,
       });
       const headers_at = performance.now();
+      clearTimeout(headers_timer);
       const via = media_url(response.url)?.hostname || "";
       if (only_official && !UPOS.test(via)) {
         return { via, message: PCDN.test(via) ? "跳过 PCDN" : "未确认官方 CDN" };
@@ -432,7 +470,9 @@
       if (!response.ok) return { message: "HTTP " + response.status };
       if (direct) {
         const bounds = response_range(response);
-        if (!bounds || bounds.start !== 0 || bounds.end !== limit - 1) return { message: "未确认分段范围" };
+        if (!bounds || bounds.start !== 0 || bounds.end !== Math.min(limit, bounds.total) - 1) {
+          return { message: "未确认分段范围" };
+        }
       }
       if (!response.body || /(?:text\/|json|xml)/i.test(response.headers.get("Content-Type") || "")) {
         return { message: "未返回媒体数据" };
@@ -455,13 +495,14 @@
       return { message: "读取失败" };
     } finally {
       clearTimeout(timer);
+      clearTimeout(headers_timer);
       batch.signal.removeEventListener("abort", cancel);
       // 遇到忽略 Range 的服务器，读够样本即中止剩余传输。
       controller.abort();
     }
   }
 
-  async function measure_routes(only_official = settings.official_only, reuse_speed = false) {
+  async function measure_routes(only_official = settings.official_only, reuse_speed = false, automatic = false) {
     clear_measurements();
     measured_official = only_official;
     const batch = new AbortController();
@@ -472,11 +513,18 @@
     }
     while (true) {
       const next = [...candidates].find(([host]) => !speeds.has(host) && (!only_official || UPOS.test(host)));
-      if (!next) break;
+      if (!next) {
+        if (only_official && ![...speeds.values()].some(item => item.rate && UPOS.test(item.via)) && enable_reserves()) continue;
+        break;
+      }
       const [host, raw] = next;
+      if (automatic && (host_rank(host) > 0 || cooling(raw))) {
+        speeds.set(host, { message: "暂时跳过故障节点" });
+        continue;
+      }
       speeds.set(host, { message: "测速中…" });
       schedule_render();
-      const result = await sample_speed(raw, batch, SAMPLE_BYTES, only_official);
+      const result = await sample_speed(raw, batch, SAMPLE_BYTES, only_official, { automatic });
       if (batch.signal.aborted || measuring !== batch) return false;
       if (candidates.has(host) && (!only_official || candidates.get(host) === raw)) {
         speeds.set(host, result);
@@ -502,7 +550,7 @@
     const checks = new Map();
     for (const host of order) {
       const sample = speeds.get(host);
-      if (sample.raw && UPOS.test(sample.via)) checks.set(sample.raw, true);
+      if (sample?.raw && UPOS.test(sample.via)) checks.set(sample.raw, true);
     }
     const media = new Set();
     // 视频与音频分别选出正在播放的轨道，还未观察到媒体请求时取清单里的第一条。
@@ -515,7 +563,7 @@
     const later = track_urls.filter(track => !active.has(track));
 
     async function verify(track) {
-      const urls = track.filter(url => order.includes(url.hostname))
+      const urls = track.filter(url => order.includes(url.hostname) && !cooling(url.href))
         .sort((a, b) => order.indexOf(a.hostname) - order.indexOf(b.hostname));
       const playing = observed.get(track_names.get(track[0].pathname));
       const current = on_ready && urls.find(url => url.href === playing?.raw && UPOS.test(playing.response));
@@ -528,7 +576,8 @@
         if (batch.signal.aborted) return;
         if (!checks.has(url.href)) {
           // 共享进行中的核对，只对完全相同的签名网址复用结果。
-          checks.set(url.href, sample_speed(url.href, batch, 1, true).then(result => result.rate > 0 && UPOS.test(result.via)));
+          checks.set(url.href, sample_speed(url.href, batch, 1, true, { automatic: Boolean(on_ready) })
+            .then(result => result.rate > 0 && UPOS.test(result.via)));
         }
         if (await checks.get(url.href)) return url.href;
       }
@@ -560,7 +609,8 @@
     const routes = new Map();
     for (const track of track_urls) {
       // 补充的入口必须经过本轨道校验后才能用于选线。
-      const eligible = track.filter(url => !supplemental.has(url.href) || verified_media?.has(url.href));
+      const eligible = track.filter(url => !cooling(url.href) &&
+        (!supplemental.has(url.href) || verified_media?.has(url.href)));
       if (!eligible.length) continue;
       const best = eligible.reduce((a, b) => priority(b) < priority(a) ? b : a);
       if (verified_media && !verified_media.has(best.href)) continue;
@@ -584,6 +634,37 @@
     }
   }
 
+  // 按完整签名地址隔离故障，避免一条音轨的 403 误伤同主机的其他轨道。
+  function cooling(url) {
+    return failures.get(url)?.until > performance.now();
+  }
+
+  // 主机状态只影响重试顺序，不替代轨道签名和范围校验。单个文件的 403 不影响其他轨道。
+  function host_rank(host) {
+    const state = host_health.get(host);
+    if (!state || state.until <= performance.now()) return 0;
+    return state.failures >= 2 ? 1 : state.failures ? 0 : -1;
+  }
+
+  function record_health(raw, success) {
+    const host = new URL(raw).hostname;
+    if (!UPOS.test(host)) return;
+    const previous = host_health.get(host);
+    const now = performance.now();
+    const failures = success ? 0 : 1 + (previous?.until > now ? previous.failures : 0);
+    host_health.set(host, { failures, until: now + (success ? 120000 : 20000) });
+  }
+
+  function mark_failed(routes, url) {
+    if (routes !== segment_routes || !listed_source(url, "GET")) return;
+    release_target(routes, url);
+    const count = Math.min(4, (failures.get(url)?.count || 0) + 1);
+    failures.set(url, { count, until: performance.now() + 5000 * 2 ** (count - 1) });
+    verified_media?.delete(url);
+    recent_speeds.delete(new URL(url).hostname);
+    schedule_render();
+  }
+
   function listed_source(raw, method) {
     if (String(method).toUpperCase() !== "GET") return null;
     const source = media_url(raw)?.href;
@@ -603,17 +684,28 @@
   }
 
   // 拼接后的响应仍描述最初的完整范围，克隆件也保留该请求的地址和只读响应头。
-  function with_range_metadata(result, original) {
+  function with_range_metadata(result, original, signal) {
     Object.defineProperties(result, {
       url: { value: original.url }, redirected: { value: original.redirected },
       type: { value: original.type }, headers: { value: original.headers },
-      clone: { value() { return with_range_metadata(Response.prototype.clone.call(this), original); } },
+      clone: { value() { return with_range_metadata(Response.prototype.clone.call(this), original, signal); } },
     });
+    // Chromium 读取合成响应时会把流的 AbortError 改成 TypeError，恢复播放器的取消原因。
+    for (const key of ["arrayBuffer", "blob", "bytes"]) {
+      const read = Response.prototype[key];
+      if (!read) continue;
+      Object.defineProperty(result, key, { value(...args) {
+        return read.apply(this, args).catch(error => {
+          signal.throwIfAborted();
+          throw error;
+        });
+      } });
+    }
     return result;
   }
 
-  function stream_range(request, source, first, target, controller, bounds) {
-    let active = { url: target, controller, reader: first.body.getReader(), routes: segment_routes };
+  function stream_range(request, source, first, target, controller, bounds, plan) {
+    let active = { url: target, controller, reader: first.body.getReader(), routes: segment_routes, redirected: first.redirected };
     let offset = bounds.start;
     let next = null;
     let output;
@@ -635,47 +727,103 @@
     async function connect(attempt, start) {
       const routes = segment_routes;
       const started = performance.now();
-      const timer = setTimeout(() => attempt.controller.abort(), RESUME_HEADERS_TIMEOUT);
+      const wait = attempt.recovery ? Math.min(HEADERS_TIMEOUT, plan.left) : HEADERS_TIMEOUT;
+      const timer = setTimeout(() => attempt.controller.abort(), wait);
       try {
         const headers = new Headers(request.headers);
         headers.set("Range", `bytes=${start}-${bounds.end}`);
         const response = await native_fetch.call(window, new Request(attempt.url, request), {
           headers, signal: attempt.controller.signal,
+          ...(supplemental.has(attempt.url) ? { credentials: "omit" } : {}),
+          redirect: attempt.recovery || verified_media || supplemental.has(attempt.url) ? "manual" : request.redirect,
         });
         const part = response_range(response);
         const other_tag = response.headers.get("ETag");
-        if (!part || part.start !== start || part.end !== bounds.end || part.total !== bounds.total ||
+        if (!media_response(response) || !part || part.start !== start || part.end !== bounds.end || part.total !== bounds.total ||
             (etag && other_tag && !etag.startsWith("W/") && !other_tag.startsWith("W/") && etag !== other_tag)) {
           throw new Error("新节点未返回匹配的媒体范围");
         }
-        if (finished || next !== attempt || !pending_segments.has(pending) || segment_routes.get(source) !== attempt.url) {
+        // 响应头正确但正文可能永远不来。拿到第一块有效数据后再终止原连接。
+        const reader = response.body.getReader();
+        const prefix = await reader.read();
+        if (prefix.done || !prefix.value.byteLength || prefix.value.byteLength > part.end - start + 1) {
+          throw new Error("续传节点没有返回有效数据");
+        }
+        if (finished || next !== attempt || !pending_segments.has(pending) || routes !== segment_routes ||
+            !track_for(source)?.some(url => url.href === attempt.url) ||
+            (!attempt.recovery && segment_routes.get(source) !== attempt.url)) {
           attempt.controller.abort();
           return;
         }
         const previous = active;
-        active = { url: attempt.url, controller: attempt.controller, reader: response.body.getReader(), routes };
+        active = { url: attempt.url, controller: attempt.controller, reader, prefix, routes, redirected: response.redirected };
+        if (reserve_samples.has(new URL(attempt.url).hostname)) enable_reserves();
+        if (attempt.recovery) remember_target(source, attempt.url, routes);
         previous.controller.abort();
         record_request(attempt.url, response.url, started);
       } catch {
         attempt.controller.abort();
         if (!finished && next === attempt && pending_segments.has(pending)) {
-          release_target(routes, attempt.url);
-          panel?.notice("新节点未能确认剩余字节范围，此分段继续使用原连接。");
+          mark_failed(routes, attempt.url);
+          if (!attempt.recovery) panel?.notice("新节点未能确认剩余字节范围，此分段继续使用原连接。");
         }
       } finally {
         clearTimeout(timer);
+        if (attempt.recovery) plan.left -= performance.now() - started;
         if (next === attempt) next = null;
       }
     }
-    function retry(url) {
+    function retry(url, recovery = false) {
       if (finished || offset > bounds.end || next?.url === url) return false;
       next?.controller.abort();
       next = null;
       if (url === active.url) return false;
-      const attempt = { url, controller: new AbortController() };
+      const attempt = { url, recovery, controller: new AbortController() };
       next = attempt;
       attempt.ready = connect(attempt, offset);
       return true;
+    }
+
+    async function recover(current) {
+      if (finished || current !== active || !pending_segments.has(pending) ||
+          !plan.managed || !can_recover(request, track_for(source))) return;
+      if (!current.failed) {
+        current.failed = true;
+        mark_failed(current.routes, current.url);
+      }
+      plan.tried.add(current.url);
+      while (!next && !finished && active === current && offset <= bounds.end &&
+             pending_segments.has(pending) && can_recover(request, track_for(source))) {
+        const backup = alternatives(source, plan)[0];
+        if (!backup || !retry(backup.href, true)) return;
+        plan.attempts++;
+        plan.tried.add(backup.href);
+        await next.ready;
+      }
+    }
+
+    // 仅在读者索取数据时监测无进展，播放器暂停读取或流背压不会触发换线。
+    async function read_chunk(current) {
+      if (current.prefix) {
+        const prefix = current.prefix;
+        current.prefix = null;
+        return prefix;
+      }
+      const reading = current.reader.read();
+      if (!plan.managed || !pending_segments.has(pending)) return reading;
+      let timer;
+      const timeout = ms => new Promise(resolve => { timer = setTimeout(() => resolve(null), ms); });
+      try {
+        const chunk = await Promise.race([reading, timeout(STALL_TIMEOUT)]);
+        if (chunk) return chunk;
+        if (!next) await recover(current);
+        if (finished || current !== active) return null;
+        const late = await Promise.race([reading, timeout(HEADERS_TIMEOUT)]);
+        if (!late) throw new TypeError("媒体分段长时间没有数据");
+        return late;
+      } finally {
+        clearTimeout(timer);
+      }
     }
     // 小分段可先读入响应队列，播放器稍后读取也能从队列末尾续传。多留一字节以检查流结束。
     const size = bounds.end - bounds.start + 1;
@@ -687,12 +835,16 @@
           // 核对新响应期间保留旧连接和在途块，交付游标只在实际入队时推进。
           const current = active;
           try {
-            const chunk = await current.reader.read();
+            const chunk = await read_chunk(current);
             while (next && !finished) await next.ready;
             if (finished) return;
             if (current !== active) continue;
             if (chunk.done) {
               if (offset !== bounds.end + 1) throw new Error("分段提前结束");
+              if (current.routes === segment_routes && !current.failed) {
+                failures.delete(current.url);
+                if (!current.redirected) record_health(current.url, true);
+              }
               finish();
               stream.close();
               stream.byobRequest?.respond(0);
@@ -703,6 +855,10 @@
             stream.enqueue(chunk.value);
             return;
           } catch (error) {
+            while (next && !finished) await next.ready;
+            if (finished) return;
+            if (current !== active) continue;
+            await recover(current);
             while (next && !finished) await next.ready;
             if (finished) return;
             if (current !== active) continue;
@@ -717,52 +873,111 @@
     }, { highWaterMark: size <= MAX_PREFETCH_BYTES ? size + 1 : 0 });
     pending_segments.add(pending);
     request.signal.addEventListener("abort", caller_abort, { once: true });
-    return with_range_metadata(new Response(body, first), first);
+    return with_range_metadata(new Response(body, first), first, request.signal);
   }
 
-  // 官方入口有时会跳转到不可达的外部节点。只在默认优先策略下尝试同轨道直连，
-  // 保留指定节点、已核实的选线结果和调用方自己的重定向策略。
-  function direct_backups(request, source) {
-    if (settings.mode !== "upos" || request.redirect !== "follow" || verified_media) return [];
-    const host = new URL(source).hostname;
-    if (!UPOS.test(host) && !PCDN.test(host)) return [];
-    const track = track_urls.find(group => group.some(url => url.href === source));
-    if (!track || track.some(url => url.hostname === chosen || speed_order.includes(url.hostname))) return [];
-    if (PCDN.test(host)) return track.filter(url => supplemental.has(url.href));
-    return track.filter(url => url.href !== source && /\.bilivideo\.(?:com|cn)$/i.test(url.hostname) &&
-        !PCDN.test(url.hostname) && (url.protocol === "https:" || request.url.startsWith("http:")))
-      .sort((a, b) => priority(a) - priority(b));
+  function track_for(source) {
+    return track_urls.find(track => track.some(url => url.href === source));
   }
 
-  async function fetch_direct_backup(backups, request, range, signal) {
-    const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), DIRECT_HEADERS_TIMEOUT);
-    const combined = AbortSignal.any([signal, timeout.signal]);
+  function can_recover(request, track) {
+    if (!track || request.redirect !== "follow" || request.mode === "no-cors" ||
+        !track.some(url => UPOS.test(url.hostname))) return false;
+    if (verified_media) return true;
+    const selected = track.find(url => url.hostname === chosen);
+    return selected ? supplemental.has(selected.href) : settings.mode === "upos";
+  }
+
+  // 只在本轨道内重试。已测速和近期播放成功的主机优先，其余按下发顺序再到备用池。
+  function alternatives(source, plan) {
+    const track = track_for(source);
+    if (!track || plan.page !== page_epoch || !plan.managed || plan.left <= 0 || plan.attempts >= MAX_ATTEMPTS) return [];
+    return track.filter(url => !plan.tried.has(url.href) && !cooling(url.href) &&
+      (UPOS.test(url.hostname) || (!verified_media && /\.bilivideo\.(?:com|cn)$/i.test(url.hostname) && !PCDN.test(url.hostname))) &&
+      (url.protocol === "https:" || source.startsWith("http:")))
+      .sort((a, b) => {
+        const rank = url => {
+          const place = speed_order.indexOf(url.hostname);
+          const health = host_rank(url.hostname);
+          if (health > 0) return speed_order.length + 4;
+          if (place >= 0) return place;
+          if (health < 0) return speed_order.length;
+          return speed_order.length + (reserve_samples.has(url.hostname) ? 3 : UPOS.test(url.hostname) ? 1 : 2);
+        };
+        return rank(a) - rank(b);
+      });
+  }
+
+  // 起播遇到故障时，最多并行核对两个候选的首字节。只决定尝试顺序，实际请求仍须独立校验。
+  async function probe_start(options, signal) {
+    const first = options[0];
+    const second = options.find(url => url.hostname !== first.hostname && RESERVE_HOSTS.includes(url.hostname) &&
+      host_rank(url.hostname) <= 0) || options[1];
+    const batch = new AbortController();
+    const cancel = () => batch.abort();
+    signal.addEventListener("abort", cancel, { once: true });
     try {
-      for (const url of backups) {
-        if (combined.aborted) break;
-        try {
-          const response = await native_fetch.call(window, new Request(url.href, request), {
-            signal: combined, redirect: "manual",
-          });
-          const bounds = response_range(response);
-          if (bounds && bounds.start === Number(range[1]) && (!range[2] || bounds.end === Number(range[2])) &&
-              !/(?:text\/|json|xml)/i.test(response.headers.get("Content-Type") || "")) {
-            return response;
-          }
-          void response.body?.cancel().catch(() => {});
-        } catch (error) {
-          if (!combined.aborted && !(error instanceof TypeError)) throw error;
-        }
-      }
+      return await Promise.any([first, second].map(async url => {
+        const result = await sample_speed(url.href, batch, 1, true, { quick: true });
+        if (!result.rate) throw new Error("未确认首字节");
+        return url.href;
+      }));
+    } catch {
+      // 两个探测都失败时先试未探测的线路，不把首字节探测超时当作播放失败。
+      return options.find(url => url !== first && url !== second && host_rank(url.hostname) <= 0)?.href;
     } finally {
-      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      batch.abort();
     }
   }
 
-  // 收到响应头前可以重发请求，确认字节范围后由流按已交付的位置续传。
+  function remember_target(source, target, routes) {
+    const track = track_for(source);
+    if (routes !== segment_routes || !track?.some(url => url.href === target)) return;
+    const official = UPOS.test(new URL(target).hostname);
+    if (verified_media && !official) return;
+    if (verified_media) {
+      for (const url of track) {
+        verified_media.delete(url.href);
+        routes.set(url.href, target);
+      }
+      verified_media.add(target);
+    } else {
+      routes.set(source, target);
+    }
+    schedule_render(false);
+  }
+
+  function media_response(response) {
+    return response.ok && response.body && !/(?:text\/|json|xml)/i.test(response.headers.get("Content-Type") || "");
+  }
+
+  // 原生地址在跨域时可能看不到范围头，此时只允许原样交付，不能拼接或作为补充线路。
+  function valid_range(response, range, target, fallback) {
+    if (!media_response(response)) return false;
+    if (!range) return true;
+    if (response.status !== 206) return false;
+    const bounds = response_range(response);
+    if (!bounds) {
+      if (supplemental.has(target) || response.headers.has("Content-Range")) return false;
+      const size = response.headers.get("Content-Length");
+      if (!range[2] || size === null) return !fallback;
+      return Number(size) === Number(range[2]) - Number(range[1]) + 1;
+    }
+    const end = range[2] ? Math.min(Number(range[2]), bounds.total - 1) : bounds.total - 1;
+    return bounds.start === Number(range[1]) && bounds.end === end;
+  }
+
+  // 首次请求、主动换线和失败重试共用调用方的取消信号，不把用户取消计为节点故障。
   async function fetch_range(request, source, range) {
-    let destination = segment_routes.get(source) || source;
+    const track = track_for(source);
+    const plan = { page: page_epoch, tried: new Set(), attempts: 0, left: RETRY_BUDGET,
+      managed: can_recover(request, track) };
+    const preferred = plan.managed && range && !verified_media &&
+      track.find(url => url.hostname === chosen && supplemental.has(url.href));
+    const initial = range && range[1] === "0" && range[2] && Number(range[2]) < 65536 &&
+      track?.some(url => supplemental.has(url.href));
+    let destination = segment_routes.get(source) || preferred?.href || source;
     let controller;
     const pending = {
       source,
@@ -777,57 +992,110 @@
     try {
       while (true) {
         request.signal.throwIfAborted();
-        controller = new AbortController();
-        let target = destination;
         const routes = segment_routes;
-        const started = performance.now();
-        try {
-          const signal = AbortSignal.any([controller.signal, request.signal]);
-          const mapped = target !== source && supplemental.has(target);
-          const backups = mapped ? [new URL(target)] : direct_backups(request, target);
-          // 首段不能等待全清单测速完成，PCDN 请求先限时尝试本轨道的官方直连。
-          const try_first = mapped || (backups.length && PCDN.test(new URL(target).hostname));
-          let response = try_first ? null : await native_fetch.call(window, new Request(target, request), {
-            signal, redirect: backups.length ? "manual" : request.redirect,
-          });
-          if (try_first || (backups.length && response.type === "opaqueredirect")) {
-            const direct = await fetch_direct_backup(backups, request, range, signal);
-            signal.throwIfAborted();
-            if (direct) {
-              response = direct;
-              // 只复用同一清单内的完整签名地址，不覆盖等待期间用户新选的线路。
-              if (!mapped && routes === segment_routes && (routes.get(source) || source) === target &&
-                  track_urls.some(track => track.some(url => url.href === source) && track.some(url => url.href === direct.url))) {
-                routes.set(source, direct.url);
-              }
-              target = destination = direct.url;
-            } else {
-              // 补充入口失效时交还播放器的原始请求，绝不把错误页或跳转作为分段返回。
-              if (mapped) {
-                release_target(routes, target);
-                target = destination = source;
-              }
-              response = await native_fetch.call(window, new Request(target, request), { signal });
+        const managed = plan.managed && plan.page === page_epoch && can_recover(request, track_for(source));
+        controller = new AbortController();
+        const attempt = controller;
+        let target = destination;
+        let pass = false;
+        let fallback = false;
+        if (managed) {
+          const options = alternatives(source, plan);
+          const host = new URL(target).hostname;
+          if (plan.tried.has(target) || cooling(target) || PCDN.test(host) ||
+              (!preferred && host_rank(host) > 0 && options.length)) {
+            target = options[0]?.href || source;
+          }
+          if (initial && !plan.probed && !preferred && !routes.has(source) && plan.left > PROBE_TIMEOUT &&
+              options.length > 1 && target === options[0].href && host_rank(options[0].hostname) >= 0 &&
+              (plan.attempts || reserve_samples.has(options[0].hostname))) {
+            plan.probed = true;
+            const before = performance.now();
+            const best = await probe_start(options, AbortSignal.any([request.signal, attempt.signal]));
+            plan.left -= performance.now() - before;
+            request.signal.throwIfAborted();
+            if (attempt.signal.aborted) continue;
+            if (routes !== segment_routes || track !== track_for(source)) {
+              destination = segment_routes.get(source) || source;
+              continue;
             }
+            if (best && !cooling(best)) target = best;
           }
-          request.signal.throwIfAborted();
-          if (controller.signal.aborted) continue;
-          if (!response.ok) {
-            release_target(routes, target);
-            return response;
-          }
-          record_request(target, response.url, started);
-          const bounds = response_range(response);
-          if (bounds && bounds.start === Number(range[1]) && (!range[2] || bounds.end <= Number(range[2]))) {
-            return stream_range(request, source, response, target, controller, bounds);
-          }
-          return response;
-        } catch (error) {
-          request.signal.throwIfAborted();
-          if (controller.signal.aborted) continue;
-          release_target(routes, target);
-          throw error;
+          if (reserve_samples.has(new URL(target).hostname)) enable_reserves();
+          // 只有备用入口全部不可用时才恢复原地址的跳转行为，不记为成功选线。
+          pass = plan.tried.has(target) || cooling(target) || PCDN.test(new URL(target).hostname);
+          fallback = target !== source;
         }
+        destination = target;
+        const started = performance.now();
+        const limited = managed && !pass && plan.attempts < MAX_ATTEMPTS && plan.left > 0;
+        const timeout = new AbortController();
+        let timer;
+        if (limited) {
+          plan.attempts++;
+          plan.tried.add(target);
+        }
+        if (managed) {
+          // 最后放行原地址同样受总预算约束，避免回退后又被无响应的节点拖住。
+          const has_backup = (fallback && !plan.tried.has(source)) || plan.follow || alternatives(source, plan).length;
+          const wait = limited && has_backup ? (initial && plan.attempts === 1 ? PROBE_TIMEOUT : HEADERS_TIMEOUT) : RETRY_BUDGET;
+          timer = setTimeout(() => timeout.abort(new DOMException("等待媒体响应超时", "TimeoutError")),
+            Math.min(wait, Math.max(plan.left, 1)));
+        }
+        const signal = AbortSignal.any([attempt.signal, request.signal, timeout.signal]);
+        let response;
+        let error;
+        try {
+          response = await native_fetch.call(window, new Request(target, request), {
+            signal, redirect: limited ? "manual" : request.redirect,
+            ...(supplemental.has(target) ? { credentials: "omit" } : {}),
+          });
+        } catch (failure) {
+          error = failure;
+        } finally {
+          clearTimeout(timer);
+          if (managed) plan.left -= performance.now() - started;
+        }
+        request.signal.throwIfAborted();
+        if (attempt.signal.aborted) continue;
+        const redirected = response?.type === "opaqueredirect";
+        const ok = response && !timeout.signal.aborted &&
+          (managed ? valid_range(response, range, target, fallback) : response.ok);
+        if (!ok) {
+          if (!limited) {
+            release_target(routes, target);
+            if (error) throw error;
+            timeout.signal.throwIfAborted();
+            if (!managed || !response.ok) return response;
+            attempt.abort();
+            throw new TypeError("原线路未返回有效媒体分段");
+          }
+          if (routes === segment_routes && (redirected || error || timeout.signal.aborted || response?.status >= 500)) {
+            record_health(target, false);
+          }
+          mark_failed(routes, target);
+          const next = alternatives(source, plan)[0];
+          if (redirected && target === source) plan.follow = true;
+          if (plan.left > 0 && (next || plan.follow || (fallback && !plan.tried.has(source)))) {
+            attempt.abort();
+            destination = next?.href || source;
+            continue;
+          }
+          if (error) throw error;
+          timeout.signal.throwIfAborted();
+          if (redirected) throw new TypeError("媒体入口跳转失败");
+          if (!response.ok) return response;
+          attempt.abort();
+          throw new TypeError("节点未返回匹配的媒体分段");
+        }
+        if (pass) release_target(routes, target);
+        if (limited && fallback && routes === segment_routes) remember_target(source, target, routes);
+        record_request(target, response.url, started);
+        const bounds = range && response_range(response);
+        if (bounds && bounds.start === Number(range[1]) && (!range[2] || bounds.end <= Number(range[2]))) {
+          return stream_range(request, source, response, target, attempt, bounds, plan);
+        }
+        return response;
       }
     } finally {
       pending_segments.delete(pending);
@@ -848,6 +1116,9 @@
       const headers = new Headers(args[0]?.headers ?? input?.headers);
       const range = /^bytes=(\d+)-(\d*)$/i.exec(headers.get("Range") || "");
       if (range && typeof AbortSignal.any === "function") return fetch_range(new Request(input, args[0]), source, range);
+      if (!headers.has("Range") && verified_media && segment_routes.has(source) && typeof AbortSignal.any === "function") {
+        return fetch_range(new Request(input, args[0]), source, null);
+      }
     }
     const started = performance.now();
     const routes = segment_routes;
@@ -1069,7 +1340,8 @@
     if (!info || info.cleanup) return send.apply(this, args);
     const range_value = info.headers.find(([name]) => name.toLowerCase() === "range")?.[1];
     const range = /^bytes=(\d+)-(\d*)$/i.exec(range_value || "");
-    if (range && info.source && info.args[0] !== false && info.args[1] == null && info.args[2] == null &&
+    if (info.source && (range || (!range_value && verified_media && segment_routes.has(info.source))) &&
+        info.args[0] !== false && info.args[1] == null && info.args[2] == null &&
         ["arraybuffer", "blob"].includes(this.responseType) && typeof AbortSignal.any === "function") {
       return send_binary_range(this, info, range);
     }
@@ -2067,7 +2339,8 @@
     function schedule_auto() {
       if (!settings.auto || manual || auto_done) return;
       let wait = "";
-      if (settings.foreground && document.hidden) wait = "回到此标签页后自动测速。";
+      if (!navigator.onLine) wait = "网络已断开，恢复后重新选线。";
+      else if (settings.foreground && document.hidden) wait = "回到此标签页后自动测速。";
       else if (settings.save_data && navigator.connection?.saveData) wait = "浏览器已开启省流量，自动测速已暂停。";
       else if (!candidates.size) wait = "等待当前视频的播放清单。";
       else if (![...candidates.keys()].some(host => UPOS.test(host))) wait = "当前清单没有官方 CDN，继续播放原线路。";
@@ -2076,7 +2349,18 @@
         auto_note.textContent = wait;
       } else if (!auto_busy && !auto_timer) {
         auto_note.textContent = "即将自动测速。";
-        auto_timer = setTimeout(run_auto, 450);
+        // 首段下载优先，等待播放器拿到第一帧数据。无法起播时仍要启动测速来寻找其他线路。
+        const deadline = performance.now() + 2500;
+        const start = () => {
+          const video = document.querySelector("video");
+          if (video?.networkState === 2 && video.readyState < 2 && performance.now() < deadline) {
+            auto_note.textContent = "正在优先加载首帧，随后自动测速。";
+            auto_timer = setTimeout(start, 100);
+          } else {
+            void run_auto();
+          }
+        };
+        auto_timer = setTimeout(start, 450);
       }
     }
     async function run_auto() {
@@ -2088,7 +2372,7 @@
       selected_note = "";
       auto_note.textContent = "正在测速并核对官方 CDN 落点…";
       try {
-        if (!await measure_routes(true, settings.reuse_speed) || generation !== id) return;
+        if (!await measure_routes(true, settings.reuse_speed, true) || generation !== id) return;
         const order = fastest_order(true);
         let applied = false;
         function use_confirmed(hits) {
@@ -2098,7 +2382,9 @@
             speed_order = order;
             chosen = order[0];
             verified_media = new Set();
-            segment_routes = new Map();
+            // 各轨道分批核对，其他轨道已验证可用的官方线路继续工作。
+            segment_routes = new Map([...segment_routes].filter(([, target]) =>
+              UPOS.test(new URL(target).hostname) && !cooling(target)));
           }
           for (const href of hits) verified_media.add(href);
           const routes = select_segment_routes(hits);
@@ -2107,9 +2393,8 @@
           if (!applied || changes.length) {
             const current = [...observed.values()];
             const already = current.length && current.every(item => verified_media.has(item.raw) && UPOS.test(item.response));
-            selected_note = already && !changes.length ? "当前已在选定的官方 CDN，继续播放。" :
-              "已自动选定官方 CDN。" + changes.join("，");
-            auto_note.textContent = selected_note;
+            selected_note = already && !changes.length ? "当前已在选定的官方 CDN，继续播放。" : "已自动选定官方 CDN。";
+            auto_note.textContent = selected_note + changes.join("，");
           }
           applied = true;
         }
@@ -2132,7 +2417,17 @@
       schedule_auto();
     }
     document.addEventListener("visibilitychange", schedule_auto);
-    window.addEventListener("offline", () => recent_speeds.clear());
+    window.addEventListener("offline", () => {
+      recent_speeds.clear();
+      cancel_auto();
+      if (settings.auto && !manual) auto_note.textContent = "网络已断开，恢复后重新选线。";
+    });
+    window.addEventListener("online", () => {
+      failures.clear();
+      host_health.clear();
+      recent_speeds.clear();
+      if (settings.auto && !manual) manifest_changed();
+    });
     navigator.connection?.addEventListener("change", schedule_auto);
     function update_route_status() {
       if (!settings.auto || manual || !auto_done || !selected_note) return;
@@ -2146,7 +2441,7 @@
         const active = tracks.find(track => track.some(url => url.href === item?.raw));
         if (!(active ? [active] : tracks).some(track => track.some(url => segment_routes.has(url.href)))) {
           missing.push(label);
-        } else if (item && !UPOS.test(item.response)) {
+        } else if (!item?.response || !UPOS.test(item.response) || segment_routes.get(item.raw) !== item.raw) {
           waiting.push(label);
         } else {
           selected.push(label);
@@ -2154,7 +2449,10 @@
       }
       const notes = [];
       if (selected.length) notes.push((missing.length || waiting.length ? selected.join("、") : "") + selected_note);
-      if (waiting.length) notes.push("已自动选定官方 CDN，等待" + waiting.join("、") + "的官方节点响应。");
+      if (waiting.length) {
+        const prefix = selected.length ? "" : "已自动选定官方 CDN，";
+        notes.push(prefix + "等待" + waiting.join("、") + "的官方节点响应。");
+      }
       if (missing.length) notes.push(missing.join("、") + "未找到可用的官方 CDN，沿用原线路。");
       auto_note.textContent = notes.join("");
     }
@@ -2183,7 +2481,7 @@
         { value: "", label: "自动（按策略）" },
         ...options.map(name => ({
           value: name,
-          label: (candidates.has(name) ? route_type(name) : "等待下发") + " · " + name,
+          label: (reserve_samples.has(name) ? "备用官方 CDN" : candidates.has(name) ? route_type(name) : "等待下发") + " · " + name,
         })),
       ]);
       route.value = draft_host;
@@ -2206,6 +2504,7 @@
         const item = element("li", results);
         const speed = speeds.get(name);
         const label = element("span", item, name);
+        if (reserve_samples.has(name)) element("small", label, "备用官方 CDN");
         if (speed?.via && speed.via !== name) element("small", label, (speed.cached ? "上次经 " : "经 ") + speed.via);
         if (speed?.rate) {
           element("small", label, (speed.cached ? "近期测速 · " : "") + "首字节 " + speed.ttfb +
@@ -2276,6 +2575,7 @@
         return;
       }
       Object.assign(settings, next);
+      failures.clear();
       chosen = draft_host;
       speed_order = order;
       verified_media = media ? new Set(media) : null;
@@ -2298,9 +2598,21 @@
       if (restarted) updates.push(`正在新节点重试 ${restarted} 个未完成分段`);
       return updates;
     }
-    apply.onclick = () => {
+    apply.onclick = async () => {
       manual_control();
       if (measuring || verifying) clear_measurements();
+      if (reserve_samples.has(draft_host)) {
+        const name = draft_host;
+        hint.textContent = "正在核对备用节点的分段范围。";
+        const media = await confirm_tracks([name]);
+        if (!media || name !== draft_host) return;
+        if (!media.length) {
+          hint.textContent = "备用节点未返回匹配的媒体分段，已保留当前线路。";
+          return;
+        }
+        apply_selection([name], media);
+        return;
+      }
       apply_selection();
     };
     test.onclick = () => {
@@ -2321,8 +2633,8 @@
         return;
       }
       let media = null;
-      if (settings.official_only) {
-        media = await confirm_tracks(order);
+      if (settings.official_only || reserve_samples.has(order[0])) {
+        media = await confirm_tracks(order.filter(name => UPOS.test(name)));
         if (!media) return;
         if (!media.length) {
           hint.textContent = "各轨道均未确认官方 CDN 落点，已保留当前线路。";

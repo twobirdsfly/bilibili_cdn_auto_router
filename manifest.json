@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "B 站播放线路",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "查看音视频播放节点、实测线路速度，支持逐分 P 自动选择官方 CDN 和按字节续传。",
   "homepage_url": "https://github.com/twobirdsfly/bilibili_cdn_auto_router",
   "content_scripts": [
