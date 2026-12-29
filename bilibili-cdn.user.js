@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B 站播放线路
 // @namespace    bilibili-cdn-route-picker
-// @version      1.0.1
+// @version      1.0.2
 // @homepageURL  https://github.com/twobirdsfly/bilibili_cdn_auto_router
 // @downloadURL  https://raw.githubusercontent.com/twobirdsfly/bilibili_cdn_auto_router/main/bilibili-cdn.user.js
 // @updateURL    https://raw.githubusercontent.com/twobirdsfly/bilibili_cdn_auto_router/main/bilibili-cdn.user.js
@@ -30,10 +30,12 @@
   const SPEED_CACHE_TTL = 4 * 60 * 1000;
   const MAX_PREFETCH_BYTES = 8 * 1024 * 1024;
   const RESUME_HEADERS_TIMEOUT = 8000;
+  const DIRECT_HEADERS_TIMEOUT = 1500;
   const pending_segments = new Set();
   const track_names = new Map();
   let candidates = new Map();
   let track_urls = [];
+  const supplemental = new Set();
   let segment_routes = new Map();
   const speeds = new Map();
   const recent_speeds = new Map();
@@ -107,6 +109,7 @@
     start_time = performance.now();
     candidates.clear();
     track_urls = [];
+    supplemental.clear();
     segment_routes = new Map();
     pending_segments.clear();
     clear_measurements();
@@ -182,6 +185,26 @@
     return true;
   }
 
+  // 有些音轨或高清轨道只给了 PCDN。仅复用同一清单中的官方主机，
+  // 路径和完整签名取自本轨道的标准分段地址，不拼接其他画质的参数。
+  function add_direct_candidates(tracks, samples) {
+    supplemental.clear();
+    const hosts = [...samples.keys()].filter(host => UPOS.test(host));
+    if (!hosts.length) return;
+    for (const track of tracks) {
+      const edge = track.find(url => url.protocol === "https:" && /\.edge\.mountaintoys\.cn$/i.test(url.hostname) &&
+        /^\/upgcxcode\/[\w./-]+\.m4s$/i.test(url.pathname) && url.searchParams.get("upsig") &&
+        url.searchParams.get("deadline") && url.searchParams.get("uparams"));
+      if (!edge) continue;
+      for (const host of hosts) {
+        if (track.some(url => url.hostname === host)) continue;
+        const candidate = new URL("https://" + host + edge.pathname + edge.search);
+        supplemental.add(candidate.href);
+        track.push(candidate);
+      }
+    }
+  }
+
   function reorder_payload(payload) {
     sync_page();
     const wrapper = (payload?.result && typeof payload.result === "object") ? payload.result : payload?.data || payload;
@@ -206,6 +229,7 @@
       }
       if ([...samples.keys()].some(name => !candidates.has(name))) finished_at = 0;
       candidates = samples;
+      add_direct_candidates(tracks, samples);
       track_urls = tracks;
       // 忽略清单顺序和重复读取，实际签名或轨道变化才重新核对官方落点。
       const key = JSON.stringify(tracks.map(track => track.filter(url => UPOS.test(url.hostname))
@@ -387,6 +411,7 @@
   }
 
   async function sample_speed(raw, batch, limit, only_official) {
+    const direct = supplemental.has(raw);
     const controller = new AbortController();
     const cancel = () => controller.abort();
     batch.signal.addEventListener("abort", cancel, { once: true });
@@ -396,6 +421,7 @@
     try {
       const response = await native_fetch.call(window, raw, {
         headers: { Range: "bytes=0-" + (limit - 1) },
+        redirect: direct ? "manual" : "follow",
         cache: "no-store", credentials: "omit", signal: controller.signal,
       });
       const headers_at = performance.now();
@@ -404,6 +430,10 @@
         return { via, message: PCDN.test(via) ? "跳过 PCDN" : "未确认官方 CDN" };
       }
       if (!response.ok) return { message: "HTTP " + response.status };
+      if (direct) {
+        const bounds = response_range(response);
+        if (!bounds || bounds.start !== 0 || bounds.end !== limit - 1) return { message: "未确认分段范围" };
+      }
       if (!response.body || /(?:text\/|json|xml)/i.test(response.headers.get("Content-Type") || "")) {
         return { message: "未返回媒体数据" };
       }
@@ -529,7 +559,10 @@
   function select_segment_routes(only_targets) {
     const routes = new Map();
     for (const track of track_urls) {
-      const best = track.reduce((a, b) => priority(b) < priority(a) ? b : a);
+      // 补充的入口必须经过本轨道校验后才能用于选线。
+      const eligible = track.filter(url => !supplemental.has(url.href) || verified_media?.has(url.href));
+      if (!eligible.length) continue;
+      const best = eligible.reduce((a, b) => priority(b) < priority(a) ? b : a);
       if (verified_media && !verified_media.has(best.href)) continue;
       if (only_targets && !only_targets.has(best.href)) continue;
       for (const url of track) routes.set(url.href, best.href);
@@ -687,6 +720,46 @@
     return with_range_metadata(new Response(body, first), first);
   }
 
+  // 官方入口有时会跳转到不可达的外部节点。只在默认优先策略下尝试同轨道直连，
+  // 保留指定节点、已核实的选线结果和调用方自己的重定向策略。
+  function direct_backups(request, source) {
+    if (settings.mode !== "upos" || request.redirect !== "follow" || verified_media) return [];
+    const host = new URL(source).hostname;
+    if (!UPOS.test(host) && !PCDN.test(host)) return [];
+    const track = track_urls.find(group => group.some(url => url.href === source));
+    if (!track || track.some(url => url.hostname === chosen || speed_order.includes(url.hostname))) return [];
+    if (PCDN.test(host)) return track.filter(url => supplemental.has(url.href));
+    return track.filter(url => url.href !== source && /\.bilivideo\.(?:com|cn)$/i.test(url.hostname) &&
+        !PCDN.test(url.hostname) && (url.protocol === "https:" || request.url.startsWith("http:")))
+      .sort((a, b) => priority(a) - priority(b));
+  }
+
+  async function fetch_direct_backup(backups, request, range, signal) {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), DIRECT_HEADERS_TIMEOUT);
+    const combined = AbortSignal.any([signal, timeout.signal]);
+    try {
+      for (const url of backups) {
+        if (combined.aborted) break;
+        try {
+          const response = await native_fetch.call(window, new Request(url.href, request), {
+            signal: combined, redirect: "manual",
+          });
+          const bounds = response_range(response);
+          if (bounds && bounds.start === Number(range[1]) && (!range[2] || bounds.end === Number(range[2])) &&
+              !/(?:text\/|json|xml)/i.test(response.headers.get("Content-Type") || "")) {
+            return response;
+          }
+          void response.body?.cancel().catch(() => {});
+        } catch (error) {
+          if (!combined.aborted && !(error instanceof TypeError)) throw error;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // 收到响应头前可以重发请求，确认字节范围后由流按已交付的位置续传。
   async function fetch_range(request, source, range) {
     let destination = segment_routes.get(source) || source;
@@ -705,12 +778,38 @@
       while (true) {
         request.signal.throwIfAborted();
         controller = new AbortController();
-        const target = destination;
+        let target = destination;
         const routes = segment_routes;
         const started = performance.now();
         try {
           const signal = AbortSignal.any([controller.signal, request.signal]);
-          const response = await native_fetch.call(window, new Request(target, request), { signal });
+          const mapped = target !== source && supplemental.has(target);
+          const backups = mapped ? [new URL(target)] : direct_backups(request, target);
+          // 首段不能等待全清单测速完成，PCDN 请求先限时尝试本轨道的官方直连。
+          const try_first = mapped || (backups.length && PCDN.test(new URL(target).hostname));
+          let response = try_first ? null : await native_fetch.call(window, new Request(target, request), {
+            signal, redirect: backups.length ? "manual" : request.redirect,
+          });
+          if (try_first || (backups.length && response.type === "opaqueredirect")) {
+            const direct = await fetch_direct_backup(backups, request, range, signal);
+            signal.throwIfAborted();
+            if (direct) {
+              response = direct;
+              // 只复用同一清单内的完整签名地址，不覆盖等待期间用户新选的线路。
+              if (!mapped && routes === segment_routes && (routes.get(source) || source) === target &&
+                  track_urls.some(track => track.some(url => url.href === source) && track.some(url => url.href === direct.url))) {
+                routes.set(source, direct.url);
+              }
+              target = destination = direct.url;
+            } else {
+              // 补充入口失效时交还播放器的原始请求，绝不把错误页或跳转作为分段返回。
+              if (mapped) {
+                release_target(routes, target);
+                target = destination = source;
+              }
+              response = await native_fetch.call(window, new Request(target, request), { signal });
+            }
+          }
           request.signal.throwIfAborted();
           if (controller.signal.aborted) continue;
           if (!response.ok) {
@@ -1934,6 +2033,7 @@
     let generation = 0;
     let auto_busy = false;
     let auto_done = false;
+    let selected_note = "";
     let manual = false;
     function fastest_order(only_official = settings.official_only) {
       return [...speeds].filter(([host, value]) => value.rate > 0 &&
@@ -1985,6 +2085,7 @@
       if (manual || !settings.auto || !candidates.size) return;
       const id = generation;
       auto_busy = true;
+      selected_note = "";
       auto_note.textContent = "正在测速并核对官方 CDN 落点…";
       try {
         if (!await measure_routes(true, settings.reuse_speed) || generation !== id) return;
@@ -2006,8 +2107,9 @@
           if (!applied || changes.length) {
             const current = [...observed.values()];
             const already = current.length && current.every(item => verified_media.has(item.raw) && UPOS.test(item.response));
-            auto_note.textContent = already && !changes.length ? "当前已在选定的官方 CDN，继续播放。" :
+            selected_note = already && !changes.length ? "当前已在选定的官方 CDN，继续播放。" :
               "已自动选定官方 CDN。" + changes.join("，");
+            auto_note.textContent = selected_note;
           }
           applied = true;
         }
@@ -2032,7 +2134,32 @@
     document.addEventListener("visibilitychange", schedule_auto);
     window.addEventListener("offline", () => recent_speeds.clear());
     navigator.connection?.addEventListener("change", schedule_auto);
+    function update_route_status() {
+      if (!settings.auto || manual || !auto_done || !selected_note) return;
+      const missing = [];
+      const waiting = [];
+      const selected = [];
+      for (const [kind, label] of [["video", "视频"], ["audio", "音频"]]) {
+        const item = observed.get(kind);
+        const tracks = track_urls.filter(track => track_names.get(track[0].pathname) === kind);
+        if (!tracks.length) continue;
+        const active = tracks.find(track => track.some(url => url.href === item?.raw));
+        if (!(active ? [active] : tracks).some(track => track.some(url => segment_routes.has(url.href)))) {
+          missing.push(label);
+        } else if (item && !UPOS.test(item.response)) {
+          waiting.push(label);
+        } else {
+          selected.push(label);
+        }
+      }
+      const notes = [];
+      if (selected.length) notes.push((missing.length || waiting.length ? selected.join("、") : "") + selected_note);
+      if (waiting.length) notes.push("已自动选定官方 CDN，等待" + waiting.join("、") + "的官方节点响应。");
+      if (missing.length) notes.push(missing.join("、") + "未找到可用的官方 CDN，沿用原线路。");
+      auto_note.textContent = notes.join("");
+    }
     function render(update_results = true) {
+      update_route_status();
       host.toggleAttribute("data-left", settings.left);
       side.textContent = settings.left ? "移到右侧" : "移到左侧";
       if (section.hidden) return;
