@@ -72,6 +72,14 @@
     }
   }
 
+  // 跨页面只复用短期主机状态，不保存视频路径、签名或测速样本。
+  for (const [host, state] of Object.entries(read_storage("localStorage", ".health"))) {
+    if (UPOS.test(host) && Number.isInteger(state?.failures) && state.failures >= 0 &&
+        Number.isFinite(state.until) && state.until > Date.now() && state.until <= Date.now() + 120000) {
+      host_health.set(host, { failures: state.failures, until: state.until });
+    }
+  }
+
   const prefs = read_storage("localStorage", "");
   const settings = {
     mode: Object.hasOwn(MODES, prefs.mode) ? prefs.mode : "upos",
@@ -253,7 +261,7 @@
       add_direct_candidates(tracks, samples);
       // 网页会在首屏后刷新签名与清晰度清单，同一视频的节点测速可以继续。
       for (const name of speeds.keys()) {
-        if (!samples.has(name) || (measured_official && samples.get(name) !== candidates.get(name))) {
+        if (samples.get(name) !== candidates.get(name)) {
           speeds.delete(name);
           finished_at = 0;
         }
@@ -451,24 +459,25 @@
     const controller = new AbortController();
     const cancel = () => controller.abort();
     batch.signal.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, quick ? PROBE_TIMEOUT : SAMPLE_TIMEOUT);
-    const headers_timer = automatic ? setTimeout(cancel, HEADERS_TIMEOUT) : undefined;
+    const timeout = quick || (automatic && limit === 1) ? PROBE_TIMEOUT : automatic ? HEADERS_TIMEOUT : SAMPLE_TIMEOUT;
+    const timer = setTimeout(cancel, timeout);
     probe_urls.add(raw);
     const start = performance.now();
     try {
       const response = await native_fetch.call(window, raw, {
         headers: { Range: "bytes=0-" + (limit - 1) },
-        redirect: direct ? "manual" : "follow",
+        redirect: direct || automatic ? "manual" : "follow",
         cache: "no-store", credentials: "omit", signal: controller.signal,
       });
       const headers_at = performance.now();
-      clearTimeout(headers_timer);
+      if (response.type === "opaqueredirect") return { message: "跳过重定向", failed: true };
       const via = media_url(response.url)?.hostname || "";
       if (only_official && !UPOS.test(via)) {
         return { via, message: PCDN.test(via) ? "跳过 PCDN" : "未确认官方 CDN" };
       }
-      if (!response.ok) return { message: "HTTP " + response.status };
-      if (direct) {
+      if (!response.ok) return { message: "HTTP " + response.status, failed: response.status >= 500 };
+      if (automatic && response.status !== 206) return { message: "未返回分段" };
+      if (direct || (automatic && response.headers.has("Content-Range"))) {
         const bounds = response_range(response);
         if (!bounds || bounds.start !== 0 || bounds.end !== Math.min(limit, bounds.total) - 1) {
           return { message: "未确认分段范围" };
@@ -483,6 +492,8 @@
         const chunk = await reader.read();
         if (chunk.done) break;
         bytes += chunk.value.byteLength;
+        // 慢链路按实际收到的数据计速，避免为凑满样本持续占用播放带宽。
+        if (automatic && bytes >= 32 * 1024 && performance.now() - headers_at >= 200) break;
       }
       if (!bytes) return { message: "空响应" };
       const end = performance.now();
@@ -490,12 +501,11 @@
       return { rate: size * 1000 / Math.max(end - start, 1), via, raw,
         ttfb: Math.round(headers_at - start), throughput: size * 1000 / Math.max(end - headers_at, 1) };
     } catch (error) {
-      if (controller.signal.aborted) return { message: "超时" };
-      if (error instanceof TypeError) return { message: "网络或跨域受限" };
+      if (controller.signal.aborted) return { message: "超时", failed: true };
+      if (error instanceof TypeError) return { message: "网络或跨域受限", failed: true };
       return { message: "读取失败" };
     } finally {
       clearTimeout(timer);
-      clearTimeout(headers_timer);
       batch.signal.removeEventListener("abort", cancel);
       // 遇到忽略 Range 的服务器，读够样本即中止剩余传输。
       controller.abort();
@@ -509,34 +519,71 @@
     measuring = batch;
     for (const [host, cached] of recent_speeds) {
       if (performance.now() - cached.at >= SPEED_CACHE_TTL) recent_speeds.delete(host);
-      else if (reuse_speed && candidates.has(host)) speeds.set(host, { ...cached, cached: true });
+      else if (reuse_speed && candidates.has(host) && host_rank(host) <= 0 && !cooling(candidates.get(host))) {
+        speeds.set(host, { ...cached, cached: true });
+      }
     }
-    while (true) {
-      const next = [...candidates].find(([host]) => !speeds.has(host) && (!only_official || UPOS.test(host)));
-      if (!next) {
-        if (only_official && ![...speeds.values()].some(item => item.rate && UPOS.test(item.via)) && enable_reserves()) continue;
-        break;
+    const active = () => !batch.signal.aborted && measuring === batch;
+    const current = (host, raw) => active() && candidates.get(host) === raw;
+    function save(host, raw, result) {
+      if (!current(host, raw)) return;
+      speeds.set(host, result);
+      if (automatic && (result.failed || result.rate)) record_health(raw, Boolean(result.rate));
+      if (settings.reuse_speed && only_official && result.rate > 0) {
+        // 历史测速用于排序和展示，完整签名的实际落点必须在当前分 P 另行核对。
+        const { rate, ttfb, throughput, via } = result;
+        recent_speeds.set(host, { rate, ttfb, throughput, via, at: performance.now() });
+      } else {
+        recent_speeds.delete(host);
       }
-      const [host, raw] = next;
-      if (automatic && (host_rank(host) > 0 || cooling(raw))) {
-        speeds.set(host, { message: "暂时跳过故障节点" });
-        continue;
-      }
+      schedule_render();
+    }
+    async function measure(host, raw) {
+      if (!current(host, raw)) return;
       speeds.set(host, { message: "测速中…" });
       schedule_render();
       const result = await sample_speed(raw, batch, SAMPLE_BYTES, only_official, { automatic });
-      if (batch.signal.aborted || measuring !== batch) return false;
-      if (candidates.has(host) && (!only_official || candidates.get(host) === raw)) {
-        speeds.set(host, result);
-        if (settings.reuse_speed && only_official && result.rate > 0) {
-          // 历史测速用于排序和展示，完整签名的实际落点必须在当前分 P 另行核对。
-          const { rate, ttfb, throughput, via } = result;
-          recent_speeds.set(host, { rate, ttfb, throughput, via, at: performance.now() });
-        } else {
-          recent_speeds.delete(host);
+      save(host, raw, result);
+    }
+    while (active()) {
+      const pending = [...candidates].filter(([host]) => !speeds.has(host) && (!only_official || UPOS.test(host)));
+      if (!pending.length) {
+        if (only_official && ![...speeds.values()].some(item => item.rate && UPOS.test(item.via)) && enable_reserves()) continue;
+        break;
+      }
+      if (!automatic) {
+        await measure(...pending[0]);
+        continue;
+      }
+      // 首字节并发预检，先返回的节点立即开始实测。大样本始终串行，避免互相抢占带宽。
+      pending.sort(([a], [b]) => host_rank(a) - host_rank(b));
+      const queue = pending.values();
+      let downloads = Promise.resolve();
+      async function worker() {
+        for (const [host, raw] of queue) {
+          if (!current(host, raw)) continue;
+          if (host_rank(host) > 0 || cooling(raw)) {
+            save(host, raw, { message: "暂时跳过故障节点" });
+            continue;
+          }
+          if (pending.length > 1) {
+            speeds.set(host, { message: "检查直连…" });
+            schedule_render();
+            const check = await sample_speed(raw, batch, 1, true, { automatic });
+            if (!current(host, raw)) continue;
+            if (!check.rate) {
+              save(host, raw, check);
+              continue;
+            }
+            speeds.set(host, { message: "等待测速" });
+          }
+          downloads = downloads.then(() => measure(host, raw));
         }
       }
+      await Promise.all(Array.from({ length: Math.min(VERIFY_CONCURRENCY, pending.length) }, worker));
+      await downloads;
     }
+    if (!active()) return false;
     measuring = null;
     finished_at = Date.now();
     schedule_render();
@@ -639,10 +686,10 @@
     return failures.get(url)?.until > performance.now();
   }
 
-  // 主机状态只影响重试顺序，不替代轨道签名和范围校验。单个文件的 403 不影响其他轨道。
+  // 主机状态只影响重试顺序和自动测速，不替代轨道签名和范围校验。单个文件的 403 不影响其他轨道。
   function host_rank(host) {
     const state = host_health.get(host);
-    if (!state || state.until <= performance.now()) return 0;
+    if (!state || state.until <= Date.now()) return 0;
     return state.failures >= 2 ? 1 : state.failures ? 0 : -1;
   }
 
@@ -650,9 +697,13 @@
     const host = new URL(raw).hostname;
     if (!UPOS.test(host)) return;
     const previous = host_health.get(host);
-    const now = performance.now();
+    const now = Date.now();
+    // 播放时每个分段都会上报成功，避免频繁同步写入本地存储。
+    if (success && previous?.failures === 0 && previous.until > now + 60000) return;
     const failures = success ? 0 : 1 + (previous?.until > now ? previous.failures : 0);
+    for (const [name, state] of host_health) if (state.until <= now) host_health.delete(name);
     host_health.set(host, { failures, until: now + (success ? 120000 : 20000) });
+    write_storage("localStorage", ".health", Object.fromEntries(host_health));
   }
 
   function mark_failed(routes, url) {
@@ -2370,7 +2421,7 @@
       const id = generation;
       auto_busy = true;
       selected_note = "";
-      auto_note.textContent = "正在测速并核对官方 CDN 落点…";
+      auto_note.textContent = "正在测速，优先检查可直连的官方 CDN…";
       try {
         if (!await measure_routes(true, settings.reuse_speed, true) || generation !== id) return;
         const order = fastest_order(true);
@@ -2425,6 +2476,7 @@
     window.addEventListener("online", () => {
       failures.clear();
       host_health.clear();
+      write_storage("localStorage", ".health", {});
       recent_speeds.clear();
       if (settings.auto && !manual) manifest_changed();
     });
